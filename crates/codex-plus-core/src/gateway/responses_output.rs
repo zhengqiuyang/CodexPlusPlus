@@ -235,32 +235,37 @@ impl OutputText {
         done: bool,
         summary: bool,
     ) -> Result<Option<TextDelta>, &'static str> {
+        let mut emit_text = text;
         if kind == TextKind::Reasoning && !done {
-            let current = {
+            let (prev_len, current) = {
                 let stream = self
                     .reasoning_streams
                     .entry((key, index, summary))
                     .or_default();
+                let prev_len = stream.len();
                 stream.push_str(text);
-                stream.clone()
+                (prev_len, stream.clone())
             };
-            if self.reasoning_streams.iter().any(|((stream_key, stream_index, stream_summary), stream)| {
-                *stream_key == key
-                    && *stream_index == index
-                    && *stream_summary != summary
-                    && stream == &current
-            }) {
-                return Ok(None);
+            if let Some(other) = self.reasoning_streams.get(&(key, index, !summary)) {
+                if other.starts_with(&current) {
+                    return Ok(None);
+                }
+                if !other.is_empty()
+                    && current.starts_with(other.as_str())
+                    && prev_len < other.len()
+                {
+                    emit_text = &text[other.len() - prev_len..];
+                }
             }
         }
         let part = self.parts.entry((key, kind, index)).or_default();
         let suffix = if done {
             part.done = true;
-            text.strip_prefix(&part.sent).ok_or(CONFLICTING_TEXT)?
+            emit_text.strip_prefix(&part.sent).ok_or(CONFLICTING_TEXT)?
         } else if part.done {
             return Ok(None);
         } else {
-            text
+            emit_text
         };
         if suffix.is_empty() {
             return Ok(None);
@@ -787,6 +792,41 @@ mod tests {
         assert_eq!(joined(&anthropic, "/delta/thinking"), "We need answer.");
         for chunks in [&chat, &gemini, &anthropic] {
             assert!(chunks.iter().all(|chunk| chunk["error"].is_null()), "{chunks:?}");
+        }
+    }
+
+    #[test]
+    fn duplicate_reasoning_and_summary_deltas_dedup_across_order_and_chunking() {
+        for events in [
+            // Sequential: full reasoning_text stream followed by duplicate reasoning_summary_text stream.
+            vec![
+                json!({"type":"response.reasoning_text.delta","item_id":"r","content_index":0,"delta":"We need "}),
+                json!({"type":"response.reasoning_text.delta","item_id":"r","content_index":0,"delta":"answer."}),
+                json!({"type":"response.reasoning_summary_text.delta","item_id":"r","summary_index":0,"delta":"We need "}),
+                json!({"type":"response.reasoning_summary_text.delta","item_id":"r","summary_index":0,"delta":"answer."}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[
+                    {"id":"r","type":"reasoning","summary":[{"type":"summary_text","text":"We need answer."}]}
+                ]}}),
+            ],
+            // Staggered chunk boundaries across the two duplicate streams.
+            vec![
+                json!({"type":"response.reasoning_text.delta","item_id":"r","content_index":0,"delta":"We "}),
+                json!({"type":"response.reasoning_summary_text.delta","item_id":"r","summary_index":0,"delta":"We need "}),
+                json!({"type":"response.reasoning_text.delta","item_id":"r","content_index":0,"delta":"need "}),
+                json!({"type":"response.reasoning_text.delta","item_id":"r","content_index":0,"delta":"answer."}),
+                json!({"type":"response.reasoning_summary_text.delta","item_id":"r","summary_index":0,"delta":"answer."}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[
+                    {"id":"r","type":"reasoning","summary":[{"type":"summary_text","text":"We need answer."}]}
+                ]}}),
+            ],
+        ] {
+            let [chat, gemini, anthropic] = translate(&frames(&events));
+            assert_eq!(joined(&chat, "/choices/0/delta/reasoning_content"), "We need answer.");
+            assert_eq!(joined(&gemini, "/candidates/0/content/parts/0/text"), "We need answer.");
+            assert_eq!(joined(&anthropic, "/delta/thinking"), "We need answer.");
+            for chunks in [&chat, &gemini, &anthropic] {
+                assert!(chunks.iter().all(|chunk| chunk["error"].is_null()), "{chunks:?}");
+            }
         }
     }
 
