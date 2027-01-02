@@ -1968,8 +1968,7 @@ impl Default for AnthropicSseToResponsesConverter {
 struct ReasoningItemPatcher {
     buffer: String,
     utf8_remainder: Vec<u8>,
-    groups: Vec<Vec<Value>>,
-    used: usize,
+    pending_blocks: Vec<Value>,
     /// 按 reasoning item 的 `id` 缓存已补上的签名信封，确保 `response.output_item.done`
     /// 与 `response.completed.response.output` 都能拿到同一份完整 `encrypted_content`。
     patched_by_id: BTreeMap<String, String>,
@@ -1977,13 +1976,11 @@ struct ReasoningItemPatcher {
 
 impl ReasoningItemPatcher {
     fn is_idle(&self) -> bool {
-        self.groups.is_empty() && self.patched_by_id.is_empty() && self.buffer.is_empty()
+        self.pending_blocks.is_empty() && self.patched_by_id.is_empty() && self.buffer.is_empty()
     }
 
     fn add_blocks(&mut self, blocks: Vec<Value>) {
-        if !blocks.is_empty() {
-            self.groups.push(blocks);
-        }
+        self.pending_blocks.extend(blocks);
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
@@ -2067,13 +2064,13 @@ impl ReasoningItemPatcher {
             item["encrypted_content"] = json!(cached);
             return true;
         }
-        let Some(group) = self.groups.get(self.used) else {
+        if self.pending_blocks.is_empty() {
+            return false;
+        }
+        let blocks = std::mem::take(&mut self.pending_blocks);
+        let Some(encrypted) = encode_thinking_blocks(&blocks) else {
             return false;
         };
-        let Some(encrypted) = encode_thinking_blocks(group) else {
-            return false;
-        };
-        self.used += 1;
         if let Some(id) = item_id {
             self.patched_by_id.insert(id, encrypted.clone());
         }
@@ -3196,5 +3193,75 @@ mod tests {
         assert_eq!(direct_blocks.len(), 2);
         assert_eq!(direct_blocks[0]["source"]["media_type"], "image/png");
         assert_eq!(direct_blocks[1]["source"]["data"], "WXYZ");
+    }
+
+    #[test]
+    fn chunked_multiple_thinking_blocks_all_survive_in_encrypted_content() {
+        let mut converter = AnthropicSseToResponsesConverter::with_request(&json!({}));
+        let chunks = [
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_m2\",\"model\":\"claude-sonnet-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"part1\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-1\"}}\n\n",
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+            ),
+            concat!(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"part2\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig-2\"}}\n\n",
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+            ),
+            concat!(
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            ),
+        ];
+        let mut raw = Vec::new();
+        for chunk in chunks {
+            raw.extend(converter.push_bytes(chunk.as_bytes()));
+        }
+        raw.extend(converter.finish());
+        let output = String::from_utf8(raw).unwrap();
+        let events: Vec<Value> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .collect();
+
+        let done_enc = events
+            .iter()
+            .find(|e| {
+                e["type"] == "response.output_item.done"
+                    && e.pointer("/item/type").and_then(Value::as_str) == Some("reasoning")
+            })
+            .and_then(|e| e.pointer("/item/encrypted_content"))
+            .and_then(Value::as_str)
+            .expect("reasoning output_item.done must carry encrypted_content");
+        let done_sigs: Vec<String> = decode_thinking_blocks(done_enc)
+            .iter()
+            .filter_map(|b| b["signature"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(done_sigs, vec!["sig-1", "sig-2"]);
+
+        let completed_enc = events
+            .iter()
+            .find(|e| e["type"] == "response.completed")
+            .and_then(|e| e.pointer("/response/output").and_then(Value::as_array))
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["type"] == "reasoning")
+                    .and_then(|item| item["encrypted_content"].as_str())
+            })
+            .expect("response.completed reasoning item must carry encrypted_content");
+        let completed_sigs: Vec<String> = decode_thinking_blocks(completed_enc)
+            .iter()
+            .filter_map(|b| b["signature"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(completed_sigs, vec!["sig-1", "sig-2"]);
     }
 }
