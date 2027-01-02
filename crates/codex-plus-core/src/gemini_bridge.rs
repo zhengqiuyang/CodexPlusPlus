@@ -1535,26 +1535,37 @@ impl GeminiSseToResponsesConverter {
             return Vec::new();
         }
         let chat_bytes = self.bridge.push_bytes(bytes);
-        if let Some(error) = self.bridge.stream_error().map(str::to_string) {
-            return self.inner.fail(error, Some("upstream_stream_error".to_string()));
+        let mut output = if chat_bytes.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.push_bytes(&chat_bytes)
+        };
+        if let Some(error) = self
+            .bridge
+            .stream_error()
+            .filter(|_| !self.inner.has_failed())
+            .map(str::to_string)
+        {
+            output.extend(self.inner.fail(error, Some("upstream_stream_error".to_string())));
         }
-        if chat_bytes.is_empty() {
-            return Vec::new();
-        }
-        self.inner.push_bytes(&chat_bytes)
+        output
     }
 
     pub fn finish(&mut self) -> Vec<u8> {
         if self.inner.has_failed() {
             return Vec::new();
         }
-        let mut output = Vec::new();
         let chat_tail = self.bridge.finish();
+        let mut output = if chat_tail.is_empty() {
+            Vec::new()
+        } else {
+            self.inner.push_bytes(&chat_tail)
+        };
         if let Some(error) = self.bridge.stream_error().map(str::to_string) {
-            return self.inner.fail(error, Some("upstream_stream_error".to_string()));
-        }
-        if !chat_tail.is_empty() {
-            output.extend(self.inner.push_bytes(&chat_tail));
+            if !self.inner.has_failed() {
+                output.extend(self.inner.fail(error, Some("upstream_stream_error".to_string())));
+            }
+            return output;
         }
         output.extend(self.inner.finish());
         output
@@ -2249,5 +2260,54 @@ mod tests {
         .unwrap();
         assert_eq!(non_stream["choices"][0]["message"]["reasoning_content"], "内部推理");
         assert_eq!(non_stream["choices"][0]["message"]["content"], "最终结论");
+    }
+
+    #[test]
+    fn gemini_sse_to_responses_flushes_preceding_deltas_before_stream_error_in_same_batch() {
+        let sse = concat!(
+            "data: {\"responseId\":\"resp_err\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial answer\"}]}}]}\n\n",
+            "data: {\"error\":{\"message\":\"upstream overloaded\"}}\n\n"
+        );
+        let request = json!({ "model": "gemini-2.5-pro" });
+        let mut converter = GeminiSseToResponsesConverter::with_request(&request);
+        let mut out = converter.push_bytes(sse.as_bytes());
+        out.extend(converter.finish());
+        let text = String::from_utf8(out).unwrap();
+
+        assert!(converter.has_failed());
+        let delta_pos = text
+            .find("response.output_text.delta")
+            .expect("preceding delta must be emitted before failure");
+        let failed_pos = text
+            .find("response.failed")
+            .expect("response.failed must still be emitted");
+        assert!(delta_pos < failed_pos, "{text}");
+        assert!(text.contains("partial answer"), "{text}");
+        assert!(text.contains("upstream overloaded"), "{text}");
+        assert_eq!(text.matches("event: response.failed\n").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn gemini_sse_to_responses_finish_flushes_tail_deltas_before_stream_error() {
+        // Tail frame without trailing blank line produces text before hitting an unsupported inline part during finish().
+        let sse = "data: {\"responseId\":\"resp_tail\",\"modelVersion\":\"gemini-2.5-pro\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"tail partial\"},{\"inlineData\":{\"mimeType\":\"audio/wav\",\"data\":\"abc\"}}]}}]}";
+        let request = json!({ "model": "gemini-2.5-pro" });
+        let mut converter = GeminiSseToResponsesConverter::with_request(&request);
+        let mut out = converter.push_bytes(sse.as_bytes());
+        assert!(out.is_empty());
+        out.extend(converter.finish());
+        let text = String::from_utf8(out).unwrap();
+
+        assert!(converter.has_failed());
+        let delta_pos = text
+            .find("response.output_text.delta")
+            .expect("tail delta must be emitted before failure");
+        let failed_pos = text
+            .find("response.failed")
+            .expect("response.failed must still be emitted");
+        assert!(delta_pos < failed_pos, "{text}");
+        assert!(text.contains("tail partial"), "{text}");
+        assert!(text.contains("upstream_stream_error"), "{text}");
+        assert_eq!(text.matches("event: response.failed\n").count(), 1, "{text}");
     }
 }
