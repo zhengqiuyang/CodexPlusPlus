@@ -19,6 +19,22 @@ const MAX_PENDING_ARGUMENTS: usize = 4 * 1024 * 1024;
 const MAX_CALLS: usize = 64;
 const MAX_ITEM_IDENTITIES: usize = 1024;
 
+fn seam_sse_boundary(prefix: &[u8], suffix: &[u8]) -> Option<usize> {
+    if prefix.ends_with(b"\n\r") && suffix.starts_with(b"\n") {
+        Some(1)
+    } else if prefix.ends_with(b"\n") {
+        if suffix.starts_with(b"\n") {
+            Some(1)
+        } else if suffix.starts_with(b"\r\n") {
+            Some(2)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ExecCall {
     function_item_id: String,
@@ -105,34 +121,59 @@ impl ExecSseAdapter {
         if self.finished || self.failed || self.fatal.is_some() || self.terminal_success {
             return Ok(Vec::new());
         }
-        if self
-            .frame_buffer
-            .len()
-            .saturating_add(bytes.len())
-            .saturating_add(self.pending_argument_bytes)
-            .saturating_add(self.retained_metadata_bytes)
-            > MAX_PENDING_ARGUMENTS
-        {
-            return Err(self.reject("Responses SSE pending frame exceeds 4 MiB"));
-        }
-        let mut scan_from = self.frame_buffer.len().saturating_sub(2);
-        self.frame_buffer.extend_from_slice(bytes);
         let mut output = Vec::new();
-        while let Some(end) = next_sse_boundary_bytes(&self.frame_buffer, scan_from) {
-            let block: Vec<_> = self.frame_buffer.drain(..end).collect();
-            scan_from = 0;
-            if block.iter().all(|byte| byte.is_ascii_whitespace()) {
-                continue;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let Some(max_take) = self.remaining_frame_budget() else {
+                return Err(self.reject("Responses SSE pending frame exceeds 4 MiB"));
+            };
+            let window = &rest[..rest.len().min(max_take)];
+            let boundary = if self.frame_buffer.is_empty() {
+                next_sse_boundary_bytes(window, 0)
+            } else {
+                seam_sse_boundary(&self.frame_buffer, window)
+                    .or_else(|| next_sse_boundary_bytes(window, 0))
+            };
+            let Some(take) = boundary else {
+                if rest.len() > max_take {
+                    return Err(self.reject("Responses SSE pending frame exceeds 4 MiB"));
+                }
+                self.frame_buffer.extend_from_slice(rest);
+                break;
+            };
+            if self.frame_buffer.is_empty() {
+                let block = &rest[..take];
+                rest = &rest[take..];
+                self.process_frame_bytes(block, &mut output)?;
+            } else {
+                self.frame_buffer.extend_from_slice(&rest[..take]);
+                rest = &rest[take..];
+                let block = std::mem::take(&mut self.frame_buffer);
+                self.process_frame_bytes(&block, &mut output)?;
             }
-            let block = std::str::from_utf8(&block)
-                .map_err(|_| self.reject("invalid UTF-8 in Responses SSE frame"))?;
-            self.handle_frame(block.trim_end_matches(['\r', '\n']), &mut output)?;
             if self.failed || self.terminal_success {
-                self.frame_buffer.clear();
                 break;
             }
         }
         Ok(output)
+    }
+
+    fn remaining_frame_budget(&self) -> Option<usize> {
+        MAX_PENDING_ARGUMENTS.checked_sub(
+            self.frame_buffer
+                .len()
+                .saturating_add(self.pending_argument_bytes)
+                .saturating_add(self.retained_metadata_bytes),
+        )
+    }
+
+    fn process_frame_bytes(&mut self, block: &[u8], output: &mut Vec<u8>) -> Result<()> {
+        if block.iter().all(|byte| byte.is_ascii_whitespace()) {
+            return Ok(());
+        }
+        let block = std::str::from_utf8(block)
+            .map_err(|_| self.reject("invalid UTF-8 in Responses SSE frame"))?;
+        self.handle_frame(block.trim_end_matches(['\r', '\n']), output)
     }
 
     /// Completes the stream.  A successful `response.completed` is mandatory;
@@ -1768,5 +1809,83 @@ mod tests {
             );
             assert!(!adapter.succeeded());
         }
+    }
+
+    #[test]
+    fn single_push_accepts_multi_frame_stream_over_four_mib_matching_chunked_output() {
+        let mut stream = Vec::new();
+        stream.extend(frame(
+            "response.created",
+            json!({"type": "response.created", "response": {"id": "resp_big"}}),
+        ));
+        let delta_text = "a".repeat(16 * 1024);
+        let delta_frame = frame(
+            "response.output_text.delta",
+            json!({"type": "response.output_text.delta", "delta": delta_text}),
+        );
+        for _ in 0..290 {
+            stream.extend_from_slice(&delta_frame);
+        }
+        stream.extend(frame("response.output_item.added", added("big")));
+        stream.extend(frame(
+            "response.function_call_arguments.done",
+            json!({
+                "type": "response.function_call_arguments.done",
+                "item_id": "fc_big",
+                "arguments": "{\"input\":\"ok\"}"
+            }),
+        ));
+        stream.extend(frame(
+            "response.completed",
+            completed("big", r#"{"input":"ok"}"#),
+        ));
+        assert!(stream.len() > MAX_PENDING_ARGUMENTS);
+
+        let mut chunked = ExecSseAdapter::new();
+        let mut expected = Vec::new();
+        for chunk in stream.chunks(64 * 1024) {
+            expected.extend(chunked.push_bytes(chunk).unwrap());
+        }
+        expected.extend(chunked.finish().unwrap());
+        assert!(chunked.succeeded());
+
+        let mut whole = ExecSseAdapter::new();
+        let mut actual = whole.push_bytes(&stream).unwrap();
+        actual.extend(whole.finish().unwrap());
+        assert!(whole.succeeded());
+        assert_eq!(actual, expected);
+
+        // Seam boundary (\r\n split across chunks) followed by >4 MiB multi-frame batch.
+        let mut seam = ExecSseAdapter::new();
+        assert!(seam.push_bytes(b": keepalive\r\n").unwrap().is_empty());
+        let mut seam_batch = Vec::with_capacity(2 + stream.len());
+        seam_batch.extend_from_slice(b"\r\n");
+        seam_batch.extend_from_slice(&stream);
+        let mut seam_out = seam.push_bytes(&seam_batch).unwrap();
+        seam_out.extend(seam.finish().unwrap());
+        assert!(seam.succeeded());
+        assert!(seam_out.ends_with(&expected));
+    }
+
+    #[test]
+    fn single_frame_exceeding_four_mib_is_still_rejected() {
+        let oversized_unterminated = vec![b'a'; MAX_PENDING_ARGUMENTS + 1];
+        let mut adapter = ExecSseAdapter::new();
+        assert!(adapter.push_bytes(&oversized_unterminated).is_err());
+        assert!(!adapter.succeeded());
+
+        let mut oversized_terminated = vec![b'a'; MAX_PENDING_ARGUMENTS];
+        oversized_terminated.extend_from_slice(b"\n\n");
+        let mut adapter = ExecSseAdapter::new();
+        assert!(adapter.push_bytes(&oversized_terminated).is_err());
+        assert!(!adapter.succeeded());
+
+        let mut adapter = ExecSseAdapter::new();
+        let chunk = vec![b'a'; 1024 * 1024];
+        for _ in 0..4 {
+            assert!(adapter.push_bytes(&chunk).unwrap().is_empty());
+        }
+        assert!(adapter.push_bytes(b"x").is_err());
+        assert!(!adapter.succeeded());
     }
 }
